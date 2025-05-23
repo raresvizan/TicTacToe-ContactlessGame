@@ -6,8 +6,7 @@ use embassy_executor::Spawner;
 use embassy_rp::peripherals::SPI0;
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi, Phase, Polarity};
 use embassy_time::{Timer, Duration, Instant};
-use embassy_rp::gpio::{Level, Output, Pin, Input, Pull};
-use embassy_rp::pwm::{Pwm, Config as PwmConfig};
+use embassy_rp::gpio::{Level, Output, Input, Pull};
 use {defmt_rtt as _, panic_probe as _};
 
 // MAX7219 register addresses
@@ -26,254 +25,197 @@ const REG_SCAN_LIMIT: u8 = 0x0B;
 const REG_SHUTDOWN: u8 = 0x0C;
 const REG_DISPLAY_TEST: u8 = 0x0F;
 
-// Matrix pattern: smiley face
-const MATRIX: [u8; 8] = [
-    0b00000000, // Row 1
-    0b00000000, // Row 2
-    0b00000000, // Row 3
-    0b11111111, // Row 4 <- Only this row is ON (full row)
-    0b00000000, // Row 5
-    0b00000000, // Row 6
-    0b00000000, // Row 7
-    0b00000000, // Row 8
-];
-
-// Letter K
-const LETTER_K: [u8; 8] = [
-    0b00000000,
-    0b00000001,
-    0b10000010,
-    0b01000100,
-    0b00101000,
-    0b00010000,
-    0b00010000,
-    0b11111111,
-];
-
-
-// Letter A
-const LETTER_A: [u8; 8] = [
-    0b00000000,
-    0b01111111,
-    0b10001000,
-    0b10001000,
-    0b10001000,
-    0b10001000,
-    0b01111111,
-    0b00000000,
-];
-
-// Letter R
-const LETTER_R: [u8; 8] = [
-    0b00000000,
-    0b0000000,
-    0b11110001,
-    0b10001010,
-    0b10001100,
-    0b10001000,
-    0b10001000,
-    0b11111111,
-];
-
-const LETTER_D: [u8; 8] = [
-    0b00000000,
-    0b00000000,
-    0b00000000,
-    0b00001100,
-    0b00010010,
-    0b00100001,
-    0b01000001,
-    0b11111111,
-];
-
-const LETTER_N: [u8; 8] = [
-    0b11111111,
-    0b00000010,
-    0b00000100,
-    0b00001000,
-    0b00010000,
-    0b00100000,
-    0b01000000,
-    0b11111111,
-];
-
-const LETTER_I: [u8; 8] = [
-    0b00000000,
-    0b01111110,
-    0b00011000,
-    0b00011000,
-    0b00011000,
-    0b00011000,
-    0b01111110,
-    0b00000000,
-];
-
-const HEART: [u8; 8] = [
-    0b00000000,
-    0b01100110,
-    0b11111111,
-    0b11111111,
-    0b11111111,
-    0b01111110,
-    0b00111100,
-    0b00011000,
-];
-
-const LETTER_P: [u8; 8] = [
-    0b00000000,
-    0b11111110,
-    0b10000010,
-    0b10000010,
-    0b11111110,
-    0b10000000,
-    0b10000000,
-    0b10000000,
-];
-
-const LETTER_M: [u8; 8] = [
-    0b00000000,
-    0b10000001,
-    0b11000011,
-    0b10100101,
-    0b10011001,
-    0b10000001,
-    0b10000001,
-    0b10000001,
-];
-
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    info!("MAX7219 LED matrix demo starting...");
-
+    info!("Tic-Tac-Toe starting...");
     let p = embassy_rp::init(Default::default());
 
-    let sck = p.PIN_2;   // CLK
-    let mosi = p.PIN_3;  // DIN
-    let cs1 = p.PIN_4;    // LOAD/CS
-    let cs2 = p.PIN_5;    // LOAD/CS
-    let cs3 = p.PIN_6;    // LOAD/CS
-    let cs4 = p.PIN_7;    // LOAD/CS
+    // SPI & CS
+    let clk = p.PIN_2;
+    let din = p.PIN_3;
+    let mut cs1 = Output::new(p.PIN_4, Level::High);
+    let mut cs2 = Output::new(p.PIN_5, Level::High);
+    let mut cs3 = Output::new(p.PIN_6, Level::High);
+    let mut cs4 = Output::new(p.PIN_7, Level::High);
+    let mut spi_cfg = SpiConfig::default();
+    spi_cfg.frequency = 1_000_000;
+    spi_cfg.phase = Phase::CaptureOnFirstTransition;
+    spi_cfg.polarity = Polarity::IdleLow;
+    let mut spi = Spi::new_blocking(p.SPI0, clk, din, p.PIN_0, spi_cfg);
+    let mut loads = [&mut cs1, &mut cs2, &mut cs3, &mut cs4];
 
-    let button_red = Input::new(p.PIN_8, Pull::Up);
-    let button_blue = Input::new(p.PIN_9, Pull::Up);
+    // Buttons
+    let mut btn_nav = Input::new(p.PIN_8, Pull::Up);
+    let mut btn_place = Input::new(p.PIN_9, Pull::Up);
 
-    // Buzzer on PWM Slice 0, Channel A, PIN 16
-    let mut buzzer = Output::new(p.PIN_16, Level::Low);
-
-    let mut load1 = Output::new(cs1, Level::High);
-    let mut load2 = Output::new(cs2, Level::High);
-    let mut load3 = Output::new(cs3, Level::High);
-    let mut load4 = Output::new(cs4, Level::High);
-    let mut trig = Output::new(p.PIN_10, Level::Low);
-    let echo = Input::new(p.PIN_11, Pull::None);
-    let mut trig2 = Output::new(p.PIN_12, Level::Low);
-    let echo2 = Input::new(p.PIN_13, Pull::None);
-    let mut trig3 = Output::new(p.PIN_14, Level::Low);
-    let echo3 = Input::new(p.PIN_15, Pull::None);
-
-
-    // Configure SPI
-    let mut spi_config = SpiConfig::default();
-    // set the SPI frequency to 1 MHz
-    spi_config.frequency = 1_000_000;
-    spi_config.phase = Phase::CaptureOnFirstTransition;
-    spi_config.polarity = Polarity::IdleLow;
-    let mut spi = Spi::new_blocking(p.SPI0, sck, mosi, p.PIN_0, spi_config);
-
-    // Initialize MAX7219
-    send_command(&mut spi, &mut load1, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load1, REG_SCAN_LIMIT, 0x07); // Scan all digits
-    send_command(&mut spi, &mut load1, REG_DECODE_MODE, 0x00); // No decode
-    send_command(&mut spi, &mut load1, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load1, REG_DISPLAY_TEST, 0x00); // No test
-    send_command(&mut spi, &mut load1, REG_INTENSITY, 0x01);   // Medium intensity
-
-    for i in 1..=8 {
-        send_command(&mut spi, &mut load1, i, 0x00);
+    // Init displays
+    for ld in &mut loads {
+        init_max7219(&mut spi, *ld);
     }
 
-    // Initialize MAX7219
-    send_command(&mut spi, &mut load2, REG_SCAN_LIMIT, 0x07); // Scan all digits
-    send_command(&mut spi, &mut load2, REG_DECODE_MODE, 0x00); // No decode
-    send_command(&mut spi, &mut load2, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load2, REG_DISPLAY_TEST, 0x00); // No test
-    send_command(&mut spi, &mut load2, REG_INTENSITY, 0x01);   // Medium intensity
+    let mut x_score = 0;
+    let mut o_score = 0;
 
-    for i in 1..=8 {
-        send_command(&mut spi, &mut load2, i, 0x00);
-    }
-
-    // Initialize MAX7219
-    send_command(&mut spi, &mut load3, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load3, REG_SCAN_LIMIT, 0x07); // Scan all digits
-    send_command(&mut spi, &mut load3, REG_DECODE_MODE, 0x00); // No decode
-    send_command(&mut spi, &mut load3, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load3, REG_DISPLAY_TEST, 0x00); // No test
-    send_command(&mut spi, &mut load3, REG_INTENSITY, 0x01);   // Medium intensity
-
-    for i in 1..=8 {
-        send_command(&mut spi, &mut load3, i, 0x00);
-    }
-
-    // Initialize MAX7219
-    send_command(&mut spi, &mut load4, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load4, REG_SCAN_LIMIT, 0x07); // Scan all digits
-    send_command(&mut spi, &mut load4, REG_DECODE_MODE, 0x00); // No decode
-    send_command(&mut spi, &mut load4, REG_SHUTDOWN, 0x01);    // Normal operation
-    send_command(&mut spi, &mut load4, REG_DISPLAY_TEST, 0x00); // No test
-    send_command(&mut spi, &mut load4, REG_INTENSITY, 0x01);   // Medium intensity
-
-    for i in 1..=8 {
-        send_command(&mut spi, &mut load4, i, 0x00);
-    }
-
-    Timer::after(Duration::from_millis(1000)).await;
-    draw(&mut spi, &mut load1, &LETTER_P);
-    draw(&mut spi, &mut load2, &LETTER_M);
-    draw(&mut spi, &mut load3, &HEART);
-    draw(&mut spi, &mut load4, &LETTER_I);
     loop {
-        if let Some(dist) = measure_distance(&mut trig, &echo).await {
-            info!("Measured distance: {} cm", dist);
-        } else {
-            info!("Measurement timeout");
+        clear_all(&mut spi, &mut loads);
+        let winner = play_tic_tac_toe(&mut spi, &mut loads, &mut btn_nav, &mut btn_place).await;
+        match winner {
+            Some('X') => x_score += 1,
+            Some('O') => o_score += 1,
+            _ => {}
         }
-        if let Some(dist) = measure_distance(&mut trig2, &echo2).await {
-            info!("Measured distance 2: {} cm", dist);
-        } else {
-            info!("Measurement timeout");
-        }
-        if let Some(dist) = measure_distance(&mut trig3, &echo3).await {
-            info!("Measured distance 3: {} cm", dist);
-        } else {
-            info!("Measurement timeout");
+        info!("Score X:{} O:{}", x_score, o_score);
+        clear_all(&mut spi, &mut loads);
+        Timer::after(Duration::from_secs(2)).await;
+    }
+}
+
+async fn play_tic_tac_toe<SPI, B1, B2>(
+    spi: &mut SPI,
+    loads: &mut [&mut Output<'_>; 4],
+    btn_nav: &mut B1,
+    btn_place: &mut B2,
+) -> Option<char>
+where
+    SPI: embedded_hal_1::spi::SpiBus<u8>,
+    B1: embedded_hal_1::digital::InputPin,
+    B2: embedded_hal_1::digital::InputPin,
+{
+    let mut board = [None; 9];
+    let mut cursor = 0;
+    let mut current = 'X';
+    let mut blink = false;
+
+    // track last button states for edge detection
+    let mut nav_last = false;
+    let mut place_last = false;
+    // track blink timing separately
+    let mut last_blink = Instant::now();
+
+    loop {
+        // handle blink timing (300ms)
+        if Instant::now().duration_since(last_blink) >= Duration::from_millis(300) {
+            blink = !blink;
+            last_blink = Instant::now();
         }
 
-        if button_red.is_low() {
-            info!("Buton roșu apăsat");
-            for _ in 0..100 {
-                buzzer.set_high();
-                Timer::after(Duration::from_micros(1000)).await;
-                buzzer.set_low();
-                Timer::after(Duration::from_micros(1000)).await;
+        // build framebuffer once per loop
+        let mut fb = [0u8; 64];
+        draw_board_fb(&mut fb, &board);
+        if blink {
+            draw_symbol_fb(&mut fb, cursor, current);
         }
-        } else {
-            //info!("Buton roșu lăsat");
-        }
-
-        if button_blue.is_low() {
-            info!("Buton albastru apăsat");
-            for _ in 0..500 {
-                buzzer.set_high();
-                Timer::after(Duration::from_micros(1000)).await;
-                buzzer.set_low();
-                Timer::after(Duration::from_micros(1000)).await;
+        // push to display
+        for row in 0..16 {
+            for m in 0..4 {
+                let data = fb[m*8 + row % 8];
+                send_command(spi, loads[m], (row % 8 + 1) as u8, data);
             }
-        } else {
-            //info!("Buton albastru lăsat");
         }
 
-        Timer::after(Duration::from_millis(1000)).await;
+        // poll buttons every 100ms
+        let nav_now = btn_nav.is_low().unwrap_or(false);
+        let place_now = btn_place.is_low().unwrap_or(false);
+
+        // navigation edge
+        if nav_now && !nav_last {
+            cursor = next_free(&board, cursor);
+            blink = true;
+        }
+        // place edge
+        if place_now && !place_last {
+            if board[cursor].is_none() {
+                board[cursor] = Some(current);
+                if let Some(w) = check_winner(&board) {
+                    return Some(w);
+                }
+                if board.iter().all(|&c| c.is_some()) {
+                    return None;
+                }
+                cursor = next_free(&board, cursor);
+                current = if current == 'X' { 'O' } else { 'X' };
+                blink = true;
+            }
+        }
+        nav_last = nav_now;
+        place_last = place_now;
+
+        // wait debounce interval
+        Timer::after(Duration::from_millis(100)).await;
+    }
+}
+
+fn next_free(board: &[Option<char>; 9], start: usize) -> usize {
+    (1..=9)
+        .map(|i| (start + i) % 9)
+        .find(|&i| board[i].is_none())
+        .unwrap_or(start)
+}
+
+fn draw_board_fb(fb: &mut [u8; 64], board: &[Option<char>; 9]) {
+    for (i, &c) in board.iter().enumerate() {
+        if let Some(sym) = c {
+            draw_symbol_fb(fb, i, sym);
+        }
+    }
+}
+
+fn draw_symbol_fb(fb: &mut [u8; 64], idx: usize, symbol: char) {
+    let r = idx / 3;
+    let c = idx % 3;
+    let sr = r * 5 + 1;
+    let sc = c * 5 + 1;
+    let pattern = if symbol == 'X' {
+        [0b1001, 0b0110, 0b0110, 0b1001]
+    } else {
+        [0b0110, 0b1001, 0b1001, 0b0110]
+    };
+    for (dy, &row_bits) in pattern.iter().enumerate() {
+        for dx in 0..4 {
+            if (row_bits >> (3 - dx)) & 1 != 0 {
+                let row = sr + dy;
+                let col = sc + dx;
+                let (m, lr, lc, flip) = matrix_coords(row, col);
+                let (rr, cc) = if flip { (7 - lr, 7 - lc) } else { (lr, lc) };
+                fb[m*8 + rr] |= 1 << (7 - cc);
+            }
+        }
+    }
+}
+
+fn matrix_coords(row: usize, col: usize) -> (usize, usize, usize, bool) {
+    match (row, col) {
+        (0..=7, 0..=7) => (0, row, col, false),
+        (0..=7, 8..=15) => (1, row, col - 8, true),
+        (8..=15, 0..=7) => (2, row - 8, col, false),
+        (8..=15, 8..=15) => (3, row - 8, col - 8, true),
+        _ => defmt::panic!("Invalid coords {} {}", row, col),
+    }
+}
+
+fn check_winner(board: &[Option<char>; 9]) -> Option<char> {
+    const LINES: [[usize; 3]; 8] = [
+        [0, 1, 2], [3, 4, 5], [6, 7, 8],
+        [0, 3, 6], [1, 4, 7], [2, 5, 8],
+        [0, 4, 8], [2, 4, 6],
+    ];
+    for &ln in &LINES {
+        if let (Some(a), Some(b), Some(c)) = (board[ln[0]], board[ln[1]], board[ln[2]]) {
+            if a == b && b == c {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+fn clear_all<SPI: embedded_hal_1::spi::SpiBus<u8>>(spi: &mut SPI, loads: &mut [&mut Output<'_>; 4]) {
+    for _ in 0..2 {
+        for row in 1..=8 {
+            for ld in loads.iter_mut() {
+                send_command(spi, *ld, row as u8, 0);
+            }
+        }
     }
 }
 
@@ -288,44 +230,13 @@ fn send_command<SPI: embedded_hal_1::spi::SpiBus<u8>>(
     load.set_high();
 }
 
-fn draw<SPI: embedded_hal_1::spi::SpiBus<u8>>(
-    spi: &mut SPI,
-    load: &mut Output<'_>,
-    data: &[u8; 8],
-) {
-    for (i, &row) in data.iter().enumerate() {
-        send_command(spi, load, (i as u8) + 1, row);
+fn init_max7219<SPI: embedded_hal_1::spi::SpiBus<u8>>(spi: &mut SPI, load: &mut Output<'_>) {
+    send_command(spi, load, REG_SHUTDOWN, 0x01);
+    send_command(spi, load, REG_SCAN_LIMIT, 0x07);
+    send_command(spi, load, REG_DECODE_MODE, 0x00);
+    send_command(spi, load, REG_DISPLAY_TEST, 0x00);
+    send_command(spi, load, REG_INTENSITY, 0x00);
+    for i in 1..=8 {
+        send_command(spi, load, i, 0x00);
     }
-}
-
-async fn measure_distance(trig: &mut Output<'_>, echo: &Input<'_>) -> Option<u32> {
-    // Send 10us pulse
-    trig.set_low();
-    Timer::after_micros(2).await;
-    trig.set_high();
-    Timer::after_micros(10).await;
-    trig.set_low();
-
-    // Wait for echo to go high
-    let start = Instant::now();
-    while !echo.is_high() {
-        if Instant::now().duration_since(start).as_micros() > 100_000 {
-            return None; // Timeout
-        }
-    }
-    let echo_start = Instant::now();
-
-    // Wait for echo to go low
-    while echo.is_high() {
-        if Instant::now().duration_since(echo_start).as_micros() > 100_000 {
-            return None; // Timeout
-        }
-    }
-    let duration = Instant::now().duration_since(echo_start).as_micros();
-
-    // Sound speed: 343 m/s = 0.0343 cm/us
-    // Distance = (duration / 2) * 0.0343
-    let distance_cm = (duration / 2) as u32 * 343 / 10_000;
-
-    Some(distance_cm)
 }
