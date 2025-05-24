@@ -7,6 +7,7 @@ use embassy_rp::peripherals::SPI0;
 use embassy_rp::spi::{Blocking, Config as SpiConfig, Spi, Phase, Polarity};
 use embassy_time::{Timer, Duration, Instant};
 use embassy_rp::gpio::{Level, Output, Input, Pull};
+use heapless::Vec;
 use {defmt_rtt as _, panic_probe as _};
 
 // MAX7219 register addresses
@@ -26,19 +27,25 @@ const REG_SHUTDOWN: u8 = 0x0C;
 const REG_DISPLAY_TEST: u8 = 0x0F;
 
 // Text to scroll on startup
-const START_TEXT: &str = "PRESS ANY BTN TO START";
+const START_TEXT: &str = "CHOOSE GAME MODE BTN RED = BASIC BTN BLUE = SENSORS";
 const OFF_WIDTH: usize = START_TEXT.len() * 4;
 const OFF_HEIGHT: usize = 5;
 
 // Distance sensor constants
 
-const ROW_THRESHOLD_0_S1: u32 =  115;
-const ROW_THRESHOLD_1_S1: u32 = 95;
-const ROW_THRESHOLD_2_S1: u32 = 65;
+const ROW_0_MIN: u32 =  9;
+const ROW_0_MAX: u32 =  12;
+const ROW_1_MIN: u32 =  5;
+const ROW_1_MAX: u32 =  9;
+const ROW_2_MIN: u32 =  2;
+const ROW_2_MAX: u32 =  5;
 
-const ROW_THRESHOLD_0_S3: u32 =  46;
-const ROW_THRESHOLD_1_S3: u32 = 63;
-const ROW_THRESHOLD_2_S3: u32 = 87;
+const ROW_0_S3_MIN: u32 =  2;
+const ROW_0_S3_MAX: u32 =  5;
+const ROW_1_S3_MIN: u32 = 5;
+const ROW_1_S3_MAX: u32 = 8;
+const ROW_2_S3_MIN: u32 = 8;
+const ROW_2_S3_MAX: u32 = 11;
 
 // how many samples to keep in the vote window
 const SAMPLE_COUNT: usize = 7;
@@ -69,8 +76,8 @@ async fn main(_spawner: Spawner) {
     let mut btn_place = Input::new(p.PIN_9, Pull::Up);
 
     // Distance sensors
-    let mut trig = Output::new(p.PIN_10, Level::Low);
-    let echo = Input::new(p.PIN_11, Pull::None);
+    let mut trig1 = Output::new(p.PIN_10, Level::Low);
+    let echo1 = Input::new(p.PIN_11, Pull::None);
     let mut trig2 = Output::new(p.PIN_12, Level::Low);
     let echo2 = Input::new(p.PIN_13, Pull::None);
     let mut trig3 = Output::new(p.PIN_14, Level::Low);
@@ -84,18 +91,8 @@ async fn main(_spawner: Spawner) {
 
     clear_all(&mut spi, &mut loads);
     Timer::after(Duration::from_millis(300)).await;
-    loop {
-        let winner = play_tic_tac_toe_proximity(
-            &mut spi, &mut loads,
-            &mut trig, &echo,
-            &mut trig2, &echo2,
-            &mut trig3, &echo3,
-            &mut btn_place,
-        ).await;
-    }
-
-    // Scroll start message until any button is pressed
-    /*scroll_text(&mut spi, &mut loads, &mut btn_nav, &mut btn_place).await;
+    // Ask user to choose mode
+    let use_sensors = select_mode(&mut spi, &mut loads, &mut btn_nav, &mut btn_place).await;
     clear_all(&mut spi, &mut loads);
     Timer::after(Duration::from_millis(300)).await;
     let mut x_score = 0;
@@ -103,65 +100,69 @@ async fn main(_spawner: Spawner) {
 
     loop {
         clear_all(&mut spi, &mut loads);
-        let winner = play_tic_tac_toe(&mut spi, &mut loads, &mut btn_nav, &mut btn_place).await;
+        let (winner, win_line) = if use_sensors {
+            play_tic_tac_toe_proximity(
+                &mut spi, &mut loads,
+                &mut trig1, &echo1,
+                &mut trig2, &echo2,
+                &mut trig3, &echo3,
+                &mut btn_place,
+            ).await
+        } else {
+            play_tic_tac_toe(&mut spi, &mut loads, &mut btn_nav, &mut btn_place).await
+        };
+        // Update scores
         match winner {
             Some('X') => x_score += 1,
             Some('O') => o_score += 1,
             _ => {}
         }
-        if let Some(w) = winner {
-            display_winner(&mut spi, &mut loads, w).await;
-            Timer::after(Duration::from_secs(3)).await;
+        if let (Some(w), Some(line)) = (winner, win_line) {
+            display_winner(&mut spi, &mut loads, w, line).await;
         }
         info!("Score X:{} O:{}", x_score, o_score);
         display_score(&mut spi, &mut loads, x_score, o_score).await;
         Timer::after(Duration::from_secs(5)).await;
         clear_all(&mut spi, &mut loads);
-        Timer::after(Duration::from_secs(2)).await;
-    }*/
+        Timer::after(Duration::from_secs(1)).await;
+    }
 }
 
-async fn measure_distance_mm(
-    trig: &mut Output<'_>,
-    echo: &Input<'_>,
-) -> u32 {
-    // trigger pulse
+async fn measure_distance(trig: &mut Output<'_>, echo: &Input<'_>) -> Option<u32> {
+    // Send 10us pulse
     trig.set_low();
-    Timer::after(Duration::from_micros(2)).await;
+    Timer::after_micros(2).await;
     trig.set_high();
-    Timer::after(Duration::from_micros(10)).await;
+    Timer::after_micros(10).await;
     trig.set_low();
 
-    // wait for echo to go high, with timeout
+    // Wait for echo to go high
     let start = Instant::now();
-    while echo.is_low() {
-        if Instant::now().duration_since(start) > Duration::from_millis(20) {
-            return u32::MAX;
+    while !echo.is_high() {
+        if Instant::now().duration_since(start).as_micros() > 100_000 {
+            return None; // Timeout
         }
     }
-
-    // measure how long echo stays high
     let echo_start = Instant::now();
+
+    // Wait for echo to go low
     while echo.is_high() {
-        if Instant::now().duration_since(echo_start) > Duration::from_millis(20) {
-            break;
+        if Instant::now().duration_since(echo_start).as_micros() > 100_000 {
+            return None; // Timeout
         }
     }
-    let echo_end = Instant::now();
+    let duration = Instant::now().duration_since(echo_start).as_micros();
 
-    let micros = echo_end
-        .duration_since(echo_start)
-        .as_micros() as u32;
-    // distance = (time_us * speed_of_sound_mm_per_us) / 2
-    // speed_of_sound ≈ 0.343 mm/µs → multiply then divide by 2
-    (micros * 343) / 2000
+    // Sound speed: 343 m/s = 0.0343 cm/us
+    // Distance = (duration / 2) * 0.0343
+    let distance_cm = (duration / 2) as u32 * 343 / 10_000;
+
+    Some(distance_cm)
 }
-const STABLE_THRESHOLD: u8 = 3;
 
 /// Map the three sensor distances to exactly one board index (0..8),
 /// using inverted rows for sensor 1 & 2, and normal rows for sensor 3.
-// how close two readings must be to count as “the same” (in mm)
-const APPROX_MARGIN: u32 = 15;
+const APPROX_MARGIN: u32 = 2;
 
 fn choose_cell(dist1: u32, dist2: u32, dist3: u32) -> Option<usize> {
     // helper: absolute difference
@@ -172,11 +173,11 @@ fn choose_cell(dist1: u32, dist2: u32, dist3: u32) -> Option<usize> {
         && abs_diff(dist3, dist1) > APPROX_MARGIN
     {
         // map sensor 3 normally: closest→row 0, then 1, then 2
-        let r3 = if dist3 < ROW_THRESHOLD_0_S3 {
+        let r3 = if dist3 < ROW_0_S3_MAX && dist3 >= ROW_0_S3_MIN {
             0
-        } else if dist3 < ROW_THRESHOLD_1_S3 {
+        } else if dist3 < ROW_1_S3_MAX && dist3 >= ROW_1_S3_MIN {
             1
-        } else if dist3 < ROW_THRESHOLD_2_S3 {
+        } else if dist3 < ROW_2_S3_MAX && dist3 >= ROW_2_S3_MIN {
             2
         } else {
             return None;
@@ -186,31 +187,31 @@ fn choose_cell(dist1: u32, dist2: u32, dist3: u32) -> Option<usize> {
 
     // 2) otherwise map each sensor individually
     //    sensor 1 → col 2, inverted: closest→row 2, mid→1, far→0
-    let r1 = if dist1 < ROW_THRESHOLD_2_S1 {
+    let r1 = if dist1 < ROW_2_MAX && dist1 >= ROW_2_MIN {
         Some(2)
-    } else if dist1 < ROW_THRESHOLD_1_S1 {
+    } else if dist1 < ROW_1_MAX && dist1 >= ROW_1_MIN {
         Some(1)
-    } else if dist1 < ROW_THRESHOLD_0_S1 {
+    } else if dist1 < ROW_0_MAX && dist1 >= ROW_0_MIN {
         Some(0)
     } else {
         None
     };
     //    sensor 2 → col 0, inverted
-    let r2 = if dist2 < ROW_THRESHOLD_2_S1 {
+    let r2 = if dist2 < ROW_2_MAX && dist2 >= ROW_2_MIN {
         Some(2)
-    } else if dist2 < ROW_THRESHOLD_1_S1 {
+    } else if dist2 < ROW_1_MAX && dist2 >= ROW_1_MIN {
         Some(1)
-    } else if dist2 < ROW_THRESHOLD_0_S1 {
+    } else if dist2 < ROW_0_MAX && dist2 >= ROW_0_MIN {
         Some(0)
     } else {
         None
     };
     //    sensor 3 → col 1, normal
-    let r3 = if dist3 < ROW_THRESHOLD_0_S3 {
+    let r3 = if dist3 < ROW_0_S3_MAX && dist3 >= ROW_0_S3_MIN {
         Some(0)
-    } else if dist3 < ROW_THRESHOLD_1_S3 {
+    } else if dist3 < ROW_1_S3_MAX && dist3 >= ROW_1_S3_MIN {
         Some(1)
-    } else if dist3 < ROW_THRESHOLD_2_S3 {
+    } else if dist3 < ROW_2_S3_MAX && dist3 >= ROW_2_S3_MIN {
         Some(2)
     } else {
         None
@@ -242,7 +243,7 @@ async fn play_tic_tac_toe_proximity<SPI, B2>(
     trig2: &mut Output<'_>, echo2: &Input<'_>,
     trig3: &mut Output<'_>, echo3: &Input<'_>,
     btn_place: &mut B2,
-) -> Option<char>
+) -> (Option<char>, Option<[usize;3]>)
 where
     SPI: embedded_hal_1::spi::SpiBus<u8>,
     B2: embedded_hal_1::digital::InputPin,
@@ -272,12 +273,14 @@ where
         }
 
         // 2) measure & vote (skipping None)
-        let d1 = measure_distance_mm(trig1, echo1).await;
-        let d2 = measure_distance_mm(trig2, echo2).await;
-        let d3 = measure_distance_mm(trig3, echo3).await;
-        if let Some(raw) = choose_cell(d1, d2, d3) {
-            samples[sample_idx] = Some(raw);
-            sample_idx = (sample_idx + 1) % SAMPLE_COUNT;
+        let d1 = measure_distance(trig1, echo1).await;
+        let d2 = measure_distance(trig2, echo2).await;
+        let d3 = measure_distance(trig3, echo3).await;
+        if let (Some(d1), Some(d2), Some(d3)) = (d1, d2, d3) {
+            if let Some(raw) = choose_cell(d1, d2, d3) {
+                samples[sample_idx] = Some(raw);
+                sample_idx = (sample_idx + 1) % SAMPLE_COUNT;
+            }
         }
 
         // 3) tally votes
@@ -326,8 +329,10 @@ where
             if let Some(idx) = last_choice {
                 board[idx] = Some(current);
                 // win/draw
-                if let Some(w) = check_winner(&board) { return Some(w) }
-                if board.iter().all(|&c| c.is_some()) { return None }
+                if let Some((w,line)) = check_winner_line(&board) {
+                    return (Some(w), Some(line));
+                }
+                if board.iter().all(|&c| c.is_some()) { return (None,None); }
                 // next turn
                 current = if current == 'X' { 'O' } else { 'X' };
             }
@@ -343,20 +348,21 @@ where
     }
 }
 
-
-async fn scroll_text<SPI, B1, B2>(
+/// Scrolls the SELECT_TEXT and returns `true` if the blue button (sensors) was pressed,
+/// or `false` if the red button (basic) was pressed.
+async fn select_mode<SPI, B1, B2>(
     spi: &mut SPI,
     loads: &mut [&mut Output<'_>; 4],
-    btn_nav: &mut B1,
-    btn_place: &mut B2,
-) where
+    btn_basic: &mut B1,
+    btn_sensors: &mut B2,
+) -> bool
+where
     SPI: embedded_hal_1::spi::SpiBus<u8>,
     B1: embedded_hal_1::digital::InputPin,
     B2: embedded_hal_1::digital::InputPin,
 {
-    // off-screen buffer: each entry true = pixel on
+    // prepare off-screen buffer
     let mut off_fb = [false; OFF_WIDTH * OFF_HEIGHT];
-    // render characters (3×5 +1px spacing)
     for (i, ch) in START_TEXT.chars().enumerate() {
         let pat = char_pattern(ch);
         for y in 0..OFF_HEIGHT {
@@ -367,12 +373,10 @@ async fn scroll_text<SPI, B1, B2>(
             }
         }
     }
-
-    // xoff = leftmost source column index for window
     let mut xoff: isize = -16;
     loop {
+        // build window framebuffer
         let mut fb = [0u8; 64];
-        // map 16×16 window from off_fb
         for y in 0..OFF_HEIGHT {
             for x in 0..16 {
                 let src = xoff + x as isize;
@@ -381,34 +385,45 @@ async fn scroll_text<SPI, B1, B2>(
                 }
             }
         }
-        // push framebuffer
         push_fb(spi, loads, &fb);
-        // exit on button
-        if btn_nav.is_low().unwrap_or(false) || btn_place.is_low().unwrap_or(false) {
+        // check buttons
+        if btn_basic.is_low().unwrap_or(false) {
             Timer::after(Duration::from_millis(300)).await;
-            break;
+            return false;
         }
-        // scroll leftward
+        if btn_sensors.is_low().unwrap_or(false) {
+            Timer::after(Duration::from_millis(300)).await;
+            return true;
+        }
+        // scroll
         xoff += 1;
-        if xoff > OFF_WIDTH as isize {
-            xoff = -16;
-        }
+        if xoff > OFF_WIDTH as isize { xoff = -16; }
         Timer::after(Duration::from_millis(100)).await;
     }
 }
+
 // 3×5 row-based font patterns: each entry is 5 rows of 3-bit data
 fn char_pattern(c: char) -> [u8; OFF_HEIGHT] {
     match c {
         'A'=>[0b010,0b101,0b111,0b101,0b101],
         'B'=>[0b110,0b101,0b110,0b101,0b110],
+        'C'=>[0b011,0b100,0b100,0b100,0b011],
+        'D'=>[0b110,0b101,0b101,0b101,0b110],
         'E'=>[0b111,0b100,0b110,0b100,0b111],
+        'G'=>[0b011,0b100,0b101,0b101,0b011],
+        'H'=>[0b101,0b101,0b111,0b101,0b101],
+        'I'=>[0b111,0b010,0b010,0b010,0b111],
+        'L'=>[0b100,0b100,0b100,0b100,0b111],
+        'M'=>[0b101,0b111,0b111,0b101,0b101],
         'N'=>[0b101,0b111,0b101,0b101,0b101],
         'O'=>[0b111,0b101,0b101,0b101,0b111],
         'P'=>[0b110,0b101,0b110,0b100,0b100],
         'R'=>[0b110,0b101,0b110,0b101,0b101],
         'S'=>[0b011,0b100,0b010,0b001,0b110],
         'T'=>[0b111,0b010,0b010,0b010,0b010],
+        'U'=>[0b101,0b101,0b101,0b101,0b111],
         'W'=>[0b101,0b101,0b101,0b111,0b101],
+        'X'=>[0b101,0b010,0b010,0b010,0b101],
         'Y'=>[0b101,0b101,0b010,0b010,0b010],
         '0'=>[0b111,0b101,0b101,0b101,0b111],
         '1'=>[0b010,0b110,0b010,0b010,0b111],
@@ -420,18 +435,36 @@ fn char_pattern(c: char) -> [u8; OFF_HEIGHT] {
         '7'=>[0b111,0b001,0b010,0b100,0b100],
         '8'=>[0b111,0b101,0b111,0b101,0b111],
         '9'=>[0b111,0b101,0b111,0b001,0b111],
-        ' '=>[0,0,0,0,0],
-        _  =>[0,0,0,0,0],
+        '='=>[0b000,0b111,0b000,0b111,0b000],
+        ' '=>[0b000,0b000,0b000,0b000,0b000],
+        _  =>[0b000,0b000,0b000,0b000,0b000],
     }
 }
 
+/// After a win is detected, draws a line overlay across the winning three cells
+fn draw_win_line(fb: &mut [u8; 64], line: [usize; 3]) {
+    let start_idx = line[0];
+    let end_idx = line[2];
+    let sr = (start_idx / 3) * 5 + 3;
+    let sc = (start_idx % 3) * 5 + 3;
+    let er = (end_idx / 3) * 5 + 3;
+    let ec = (end_idx % 3) * 5 + 3;
+    let dr = (er as isize - sr as isize).abs();
+    let dc = (ec as isize - sc as isize).abs();
+    let steps = dr.max(dc);
+    for i in 0..=steps {
+        let y = (sr as isize * (steps - i) + er as isize * i) / steps;
+        let x = (sc as isize * (steps - i) + ec as isize * i) / steps;
+        if y >= 0 && x >= 0 && y < 16 && x < 16 {
+            set_fb_pixel(fb, y as usize, x as usize);
+        }
+    }
+}
 
-async fn play_tic_tac_toe<SPI, B1, B2>(
-    spi: &mut SPI,
-    loads: &mut [&mut Output<'_>; 4],
-    btn_nav: &mut B1,
-    btn_place: &mut B2,
-) -> Option<char>
+async fn play_tic_tac_toe<SPI,B1,B2>(
+    spi:&mut SPI, loads:&mut [&mut Output<'_>;4],
+    btn_nav:&mut B1, btn_place:&mut B2
+)->(Option<char>,Option<[usize;3]>)
 where
     SPI: embedded_hal_1::spi::SpiBus<u8>,
     B1: embedded_hal_1::digital::InputPin,
@@ -477,11 +510,11 @@ where
         if place_now && !place_last {
             if board[cursor].is_none() {
                 board[cursor] = Some(current);
-                if let Some(w) = check_winner(&board) {
-                    return Some(w);
+                if let Some((w,line))=check_winner_line(&board) { 
+                    return (Some(w),Some(line)); 
                 }
                 if board.iter().all(|&c| c.is_some()) {
-                    return None;
+                    return (None,None);
                 }
                 cursor = next_free(&board, cursor);
                 current = if current == 'X' { 'O' } else { 'X' };
@@ -500,16 +533,28 @@ async fn display_winner<SPI>(
     spi: &mut SPI,
     loads: &mut [&mut Output<'_>; 4],
     winner: char,
+    win_line: [usize;3]
 ) where SPI: embedded_hal_1::spi::SpiBus<u8> {
-    let mut fb = [0u8; 64];
-    draw_symbol_fb(&mut fb, 1, winner);
-    // draw "WON" at row 6
-    let won = ['W','O','N'];
-    for (i, &c) in won.iter().enumerate() {
-        draw_char_fb(&mut fb, 8, 2+i*4, c);
+    let mut fb = [0u8;64];
+    // draw the winning symbols
+    for &idx in &win_line {
+        draw_symbol_fb(&mut fb, idx, winner);
     }
+    // overlay the win-line
+    draw_win_line(&mut fb, win_line);
     push_fb(spi, loads, &fb);
+    Timer::after(Duration::from_secs(1)).await;
+
+    clear_all(spi, loads);
+    let mut fb2 = [0u8;64];
+    draw_symbol_fb(&mut fb2, 1, winner);
+    let won = ['W','O','N'];
+    for (i,&c) in won.iter().enumerate() {
+        draw_char_fb(&mut fb2, 8, 2+i*4, c);
+    }
+    push_fb(spi, loads, &fb2);
     Timer::after(Duration::from_secs(2)).await;
+
 }
 
 
@@ -605,17 +650,15 @@ fn matrix_coords(row: usize, col: usize) -> (usize, usize, usize, bool) {
     }
 }
 
-fn check_winner(board: &[Option<char>; 9]) -> Option<char> {
-    const LINES: [[usize; 3]; 8] = [
-        [0, 1, 2], [3, 4, 5], [6, 7, 8],
-        [0, 3, 6], [1, 4, 7], [2, 5, 8],
-        [0, 4, 8], [2, 4, 6],
+fn check_winner_line(board: &[Option<char>;9]) -> Option<(char,[usize;3])> {
+    const LINES: [[usize;3];8] = [
+        [0,1,2],[3,4,5],[6,7,8],
+        [0,3,6],[1,4,7],[2,5,8],
+        [0,4,8],[2,4,6],
     ];
-    for &ln in &LINES {
-        if let (Some(a), Some(b), Some(c)) = (board[ln[0]], board[ln[1]], board[ln[2]]) {
-            if a == b && b == c {
-                return Some(a);
-            }
+    for ln in LINES {
+        if let (Some(a),Some(b),Some(c)) = (board[ln[0]],board[ln[1]],board[ln[2]]) {
+            if a==b && b==c { return Some((a,ln)); }
         }
     }
     None
